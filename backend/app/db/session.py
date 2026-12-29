@@ -46,12 +46,8 @@ def build_async_engine_config(database_url: str) -> tuple[str, dict[str, Any]]:
     connect_args: dict[str, Any] = {}
     if ssl_mode == "disable" or ssl_flag in {"disable", "false", "0"}:
         connect_args["ssl"] = False
-    elif ssl_mode in {"allow", "prefer"}:
+    elif ssl_mode in {"allow", "prefer", "verify-ca"}:
         connect_args["ssl"] = ssl_mode
-    elif ssl_mode == "verify-ca":
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        connect_args["ssl"] = ctx
     else:
         connect_args["ssl"] = ssl.create_default_context()
 

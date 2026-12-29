@@ -54,6 +54,15 @@ def test_preserves_asyncpg_scheme_with_ssl() -> None:
     assert isinstance(connect_args["ssl"], ssl.SSLContext)
 
 
+def test_maps_verify_ca_sslmode_without_disabling_hostname_verification() -> None:
+    url, connect_args = build_async_engine_config(
+        "postgresql://user:secret@ep-cool-123.neon.tech/hookrelay?sslmode=verify-ca"
+    )
+
+    assert url == "postgresql+asyncpg://user:secret@ep-cool-123.neon.tech/hookrelay"
+    assert connect_args["ssl"] == "verify-ca"
+
+
 def test_rejects_unsupported_database_scheme() -> None:
     with pytest.raises(ValueError, match="Unsupported database URL scheme"):
         build_async_engine_config("mysql://user:pass@localhost/db")

@@ -26,15 +26,13 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: backend/pyproject.toml
+          cache-dependency-path: backend/requirements*.txt
 
-      - name: Install backend and dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+      - name: Install locked backend dependencies
+        run: pip install --only-binary :all: --no-deps -r requirements.txt -r requirements-dev.txt
 
       - name: Run Ruff lint check
         run: ruff check .
 
       - name: Run unit tests
-        run: pytest tests/unit -v
+        run: python -m pytest tests/unit -v

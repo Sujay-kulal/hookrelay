@@ -15,9 +15,11 @@ from app.db.session import get_db, get_engine
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     """Manage startup and graceful shutdown of shared database resources."""
-    yield
-    if get_engine.cache_info().currsize > 0:
-        await get_engine().dispose()
+    try:
+        yield
+    finally:
+        if get_engine.cache_info().currsize > 0:
+            await get_engine().dispose()
 
 
 app = FastAPI(
