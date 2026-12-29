@@ -29,7 +29,8 @@ jobs:
           cache-dependency-path: backend/requirements*.txt
 
       - name: Install locked backend dependencies
-        run: pip install --only-binary :all: --no-deps -r requirements.txt -r requirements-dev.txt
+        run: |
+          pip install --only-binary :all: --no-deps -r requirements.txt -r requirements-dev.txt
 
       - name: Run Ruff lint check
         run: ruff check .
