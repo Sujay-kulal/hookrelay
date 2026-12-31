@@ -134,7 +134,7 @@ def build_sanitized_error_context(
 def l2_normalize(vector: list[float]) -> list[float]:
     """L2-normalize an embedding vector (required for gemini-embedding-001 < 3072 dims)."""
     norm = math.sqrt(sum(v * v for v in vector))
-    if norm == 0.0:
+    if math.isclose(norm, 0.0, abs_tol=1e-12):
         return vector
     return [v / norm for v in vector]
 
