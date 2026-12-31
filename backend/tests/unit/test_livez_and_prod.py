@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import yaml
 from httpx import ASGITransport, AsyncClient
 
 from app.api.deps import get_redis
@@ -28,26 +29,50 @@ async def test_livez_does_not_touch_postgres_or_redis() -> None:
 
 def test_render_blueprint_settings_and_no_secrets() -> None:
     render_yaml = Path(__file__).resolve().parents[3] / "render.yaml"
-    content = render_yaml.read_text(encoding="utf-8")
+    data = yaml.safe_load(render_yaml.read_text(encoding="utf-8"))
 
-    # Region, free tier, health check, production HTTPS-only settings
-    assert "region: singapore" in content
-    assert "plan: free" in content
-    assert "healthCheckPath: /livez" in content
-    assert 'value: "production"' in content
-    assert 'value: "false"' in content  # ALLOW_HTTP_WEBHOOKS & VITE_USE_MOCK
-    assert 'value: "true"' in content  # RUN_EMBEDDED_WORKER
-    assert "alembic upgrade head" in content
-    assert "npm ci --ignore-scripts && npm run build" in content
+    assert isinstance(data, dict)
+    services = {svc["name"]: svc for svc in data["services"]}
+    assert set(services) == {"hookrelay-api", "hookrelay-web"}
 
-    # Secret keys must be sync: false (never hardcoded)
+    api = services["hookrelay-api"]
+    assert api["type"] == "web"
+    assert api["runtime"] == "python"
+    assert api["plan"] == "free"
+    assert api["region"] == "singapore"
+    assert api["healthCheckPath"] == "/livez"
+    assert (
+        api["buildCommand"]
+        == "pip install --only-binary :all: --require-hashes --no-deps -r requirements.txt"
+    )
+    assert "alembic upgrade head" in api["startCommand"]
+
+    api_env = {entry["key"]: entry for entry in api["envVars"]}
+    assert api_env["ENVIRONMENT"]["value"] == "production"
+    assert api_env["ALLOW_HTTP_WEBHOOKS"]["value"] == "false"
+    assert api_env["RUN_EMBEDDED_WORKER"]["value"] == "true"
+
+    # Secret keys must be sync: false (never hardcoded values)
     for secret_key in ("DATABASE_URL", "REDIS_URL", "JWT_SECRET_KEY", "FERNET_KEY"):
-        assert f"key: {secret_key}" in content
-    assert content.count("sync: false") == 4
+        entry = api_env[secret_key]
+        assert entry.get("sync") is False
+        assert "value" not in entry
+
+    web = services["hookrelay-web"]
+    assert web["type"] == "web"
+    assert web["runtime"] == "static"
+    assert web["buildCommand"] == "npm ci --ignore-scripts && npm run build"
+    assert web["staticPublishPath"] == "dist"
+
+    web_env = {entry["key"]: entry["value"] for entry in web["envVars"]}
+    assert web_env["VITE_USE_MOCK"] == "false"
 
     # Rewrite ordering: /api/* and /health MUST precede SPA fallback /*
-    api_idx = content.index("source: /api/*")
-    health_idx = content.index("source: /health")
-    spa_idx = content.index("destination: /index.html")
+    routes = web["routes"]
+    api_idx = next(i for i, r in enumerate(routes) if r["source"] == "/api/*")
+    health_idx = next(i for i, r in enumerate(routes) if r["source"] == "/health")
+    spa_idx = next(
+        i for i, r in enumerate(routes) if r["source"] == "/*" and r["destination"] == "/index.html"
+    )
     assert api_idx < spa_idx
     assert health_idx < spa_idx
