@@ -200,6 +200,36 @@ async def test_summarize_sanitizes_caches_and_handles_ai_errors(
             )
         ).status_code == 429
 
+        # Refresh succeeds -> replaces cached summary and strips Markdown/inline steps
+        fake_ai.summary_exc = None
+
+        async def _markdown_summary(_ctx: str) -> str:
+            if fake_ai.summary_exc is not None:
+                raise fake_ai.summary_exc
+            return "Updated **HTTP 503** summary. 1. Fix upstream. 2. Replay."
+
+        fake_ai.summarize_error = _markdown_summary  # type: ignore[method-assign]
+        r_refresh = await client.post(
+            f"/api/v1/events/{failed_ev.id}/summarize?refresh=true", headers=alice_h
+        )
+        assert r_refresh.status_code == 200
+        refreshed_text = r_refresh.json()["ai_summary"]
+        assert r_refresh.json()["cached"] is False
+        assert "**" not in refreshed_text
+        assert "\n1. Fix upstream.\n2. Replay." in refreshed_text
+
+        # Subsequent non-refresh GET and POST return the replaced normalized summary
+        r_det_after = await client.get(f"/api/v1/events/{failed_ev.id}", headers=alice_h)
+        assert r_det_after.status_code == 200
+        assert r_det_after.json()["ai_summary"] == refreshed_text
+
+        r_cached_after = await client.post(
+            f"/api/v1/events/{failed_ev.id}/summarize", headers=alice_h
+        )
+        assert r_cached_after.status_code == 200
+        assert r_cached_after.json()["cached"] is True
+        assert r_cached_after.json()["ai_summary"] == refreshed_text
+
         # Unconfigured error returns 503 cleanly
         fake_ai.summary_exc = AINotConfiguredError("not configured")
         assert (
@@ -210,11 +240,35 @@ async def test_summarize_sanitizes_caches_and_handles_ai_errors(
 
         # Embedding failure does NOT block returning/storing summary
         ev2 = await _seed_failed_event(db_session, alice)
+        # Restore FakeAIService summarize_error and verify latest attempt HTTP status matching
+        ev2.last_error = "Receiver returned HTTP 404"
+        latest_att = DeliveryAttempt(
+            event_id=ev2.id,
+            attempt_number=2,
+            request_headers={"X-HookRelay-Signature": "t=124,v1=sig2"},
+            response_status=404,
+            response_body_snippet="not found",
+            error_message="Receiver returned HTTP 404",
+            duration_ms=120,
+        )
+        db_session.add(latest_att)
+        await db_session.flush()
+
+        status_prompts: list[str] = []
+
+        async def _status_aware_summary(ctx: str) -> str:
+            status_prompts.append(ctx)
+            return "Latest attempt returned HTTP 404.\n\n1. Verify endpoint URL.\n2. Replay."
+
+        fake_ai.summarize_error = _status_aware_summary  # type: ignore[method-assign]
         fake_ai.summary_exc = None
         fake_ai.embed_exc = AIQuotaExceededError("embed quota")
         r3 = await client.post(f"/api/v1/events/{ev2.id}/summarize", headers=alice_h)
         assert r3.status_code == 200
         assert r3.json()["embedding_stored"] is False
+        assert "latest_attempt_number: 2" in status_prompts[0]
+        assert "latest_http_status: 404" in status_prompts[0]
+        assert "404" in r3.json()["ai_summary"]
     finally:
         app.dependency_overrides.pop(get_ai_service, None)
 

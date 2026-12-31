@@ -336,18 +336,20 @@ export const mockApi = {
     return { id: updated.id, status: updated.status };
   },
 
-  async summarizeEvent(id: string): Promise<EventSummarizeResponse> {
+  async summarizeEvent(id: string, refresh = false): Promise<EventSummarizeResponse> {
     await delay(220);
     const ev = events.find((e) => e.id === id);
     if (!ev) throw new ApiError(404, 'Event not found.');
+    const wasCached = Boolean(ev.ai_summary) && !refresh;
     const summary =
-      ev.ai_summary ||
-      `Receiver returned repeated failures for ${ev.event_type}. Check upstream database pool limits and receiver timeouts, then replay once healthy.`;
+      wasCached && ev.ai_summary
+        ? ev.ai_summary
+        : `Receiver returned repeated failures for ${ev.event_type}.\n\n1. Check upstream database pool limits and receiver timeouts.\n2. Replay the event once the receiver is healthy.`;
     events = events.map((e) => (e.id === id ? { ...e, ai_summary: summary } : e));
     return {
       event_id: id,
       ai_summary: summary,
-      cached: Boolean(ev.ai_summary),
+      cached: wasCached,
       model: 'gemini-3.5-flash-lite',
       embedding_stored: true,
     };

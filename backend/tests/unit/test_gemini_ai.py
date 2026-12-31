@@ -13,6 +13,7 @@ from app.services.gemini_ai import (
     _classify_provider_error,
     build_sanitized_error_context,
     l2_normalize,
+    normalize_plain_text_summary,
     sanitize_error_text,
 )
 
@@ -132,3 +133,50 @@ def test_delivery_worker_does_not_depend_on_ai_module() -> None:
         src = (worker_dir / filename).read_text(encoding="utf-8")
         assert "gemini_ai" not in src
         assert "google.genai" not in src
+
+
+def test_normalize_plain_text_summary_strips_markdown_and_breaks_steps() -> None:
+    raw = (
+        "### Failure Summary\n"
+        "The **latest attempt** returned `HTTP 503`. "
+        "1. Check the **upstream service** logs. 2. Replay the event once healthy."
+    )
+    cleaned = normalize_plain_text_summary(raw)
+    assert "**" not in cleaned
+    assert "`" not in cleaned
+    assert "###" not in cleaned
+    assert cleaned.splitlines() == [
+        "Failure Summary",
+        "The latest attempt returned HTTP 503.",
+        "1. Check the upstream service logs.",
+        "2. Replay the event once healthy.",
+    ]
+
+
+def test_build_sanitized_error_context_highlights_latest_attempt_http_status() -> None:
+    older_attempt = SimpleNamespace(
+        attempt_number=1,
+        response_status=500,
+        duration_ms=250,
+        error_message="Receiver returned HTTP 500",
+        response_body_snippet="internal error",
+    )
+    latest_attempt = SimpleNamespace(
+        attempt_number=2,
+        response_status=429,
+        duration_ms=110,
+        error_message="Receiver returned HTTP 429",
+        response_body_snippet="rate limited",
+    )
+    ctx = build_sanitized_error_context(
+        event_type="invoice.paid",
+        status="retrying",
+        retry_count=2,
+        max_attempts=8,
+        last_error="Receiver returned HTTP 429",
+        attempts=[older_attempt, latest_attempt],
+    )
+    assert ctx is not None
+    assert "latest_attempt_number: 2" in ctx
+    assert "latest_http_status: 429" in ctx
+    assert "latest_error: Receiver returned HTTP 429" in ctx

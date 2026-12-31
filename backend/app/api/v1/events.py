@@ -29,6 +29,7 @@ from app.schemas.event import (
     EventStatusLiteral,
     EventSummaryResponse,
 )
+from app.services.gemini_ai import normalize_plain_text_summary
 from app.worker.retry_scheduler import remove_scheduled_retry
 
 logger = logging.getLogger(__name__)
@@ -278,7 +279,7 @@ async def get_event_detail(
         created_at=ev.created_at,
         updated_at=ev.updated_at,
         payload=ev.payload,
-        ai_summary=ev.ai_summary,
+        ai_summary=normalize_plain_text_summary(ev.ai_summary) if ev.ai_summary else None,
         delivery_attempts=[
             DeliveryAttemptResponse(
                 id=att.id,

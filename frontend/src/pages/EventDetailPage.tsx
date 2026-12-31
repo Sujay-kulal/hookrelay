@@ -9,7 +9,11 @@ import {
   replayEvent,
   summarizeEvent,
 } from '@/api/endpoints';
-import type { EventSummarizeResponse, SimilarEventsResponse } from '@/api/types';
+import type {
+  EventSummarizeResponse,
+  SimilarEventsResponse,
+  WebhookEventDetail,
+} from '@/api/types';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { CopyButton } from '@/components/ui/CopyButton';
@@ -54,6 +58,9 @@ export function EventDetailPage() {
     onSuccess: (res) => {
       setSummaryError(null);
       setSummaryResult(res);
+      queryClient.setQueryData<WebhookEventDetail>(['event', id], (old) =>
+        old ? { ...old, ai_summary: res.ai_summary } : old
+      );
       void queryClient.invalidateQueries({ queryKey: ['event', id] });
     },
     onError: (err) => {
@@ -103,7 +110,9 @@ export function EventDetailPage() {
         Boolean(a.error_message) ||
         (a.response_status !== null && (a.response_status < 200 || a.response_status >= 300))
     );
-  const displayedSummary = summaryResult?.ai_summary ?? ev.ai_summary ?? null;
+  const activeSummaryResult = summaryResult?.event_id === id ? summaryResult : null;
+  const activeSimilarResult = similarResult?.event_id === id ? similarResult : null;
+  const displayedSummary = activeSummaryResult?.ai_summary ?? ev.ai_summary ?? null;
 
   return (
     <div className="space-y-5">
@@ -337,14 +346,16 @@ export function EventDetailPage() {
               <div className="rounded-md border border-line-subtle bg-canvas p-3">
                 <div className="mb-1 flex items-center justify-between text-[11px] text-ink-muted">
                   <span className="font-medium text-ink-secondary">Gemini Failure Summary</span>
-                  {summaryResult ? (
+                  {activeSummaryResult ? (
                     <span className="font-mono">
-                      {summaryResult.model}
-                      {summaryResult.cached ? ' · cached' : ''}
+                      {activeSummaryResult.model}
+                      {activeSummaryResult.cached ? ' · cached' : ''}
                     </span>
                   ) : null}
                 </div>
-                <p className="text-xs leading-relaxed text-ink-primary">{displayedSummary}</p>
+                <p className="whitespace-pre-line text-xs leading-relaxed text-ink-primary">
+                  {displayedSummary}
+                </p>
               </div>
             ) : null}
 
@@ -357,18 +368,18 @@ export function EventDetailPage() {
               </p>
             ) : null}
 
-            {similarResult ? (
-              similarResult.items.length === 0 ? (
+            {activeSimilarResult ? (
+              activeSimilarResult.items.length === 0 ? (
                 <p className="font-mono text-[11px] text-ink-muted">
                   No similar failed events found in your account yet.
                 </p>
               ) : (
                 <div className="space-y-2">
                   <h3 className="text-[11px] font-medium text-ink-secondary">
-                    Similar Failed Events ({similarResult.items.length})
+                    Similar Failed Events ({activeSimilarResult.items.length})
                   </h3>
                   <ul className="divide-y divide-line-subtle rounded-md border border-line-subtle bg-canvas">
-                    {similarResult.items.map((item) => (
+                    {activeSimilarResult.items.map((item) => (
                       <li key={item.event_id} className="px-3 py-2">
                         <Link
                           to={`/deliveries/${item.event_id}`}

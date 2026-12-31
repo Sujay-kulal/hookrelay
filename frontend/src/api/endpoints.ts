@@ -186,7 +186,7 @@ export async function summarizeEvent(
   id: string,
   refresh = false
 ): Promise<EventSummarizeResponse> {
-  if (USE_MOCK) return mockApi.summarizeEvent(id);
+  if (USE_MOCK) return mockApi.summarizeEvent(id, refresh);
   const query = refresh ? '?refresh=true' : '';
   const { data } = await apiRequest<EventSummarizeResponse>(
     `${API_BASE}/events/${encodeURIComponent(id)}/summarize${query}`,
