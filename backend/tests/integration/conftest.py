@@ -5,6 +5,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from app.core.config import get_settings
+from app.core.rate_limit import close_redis_client
 from app.db.session import build_async_engine_config, get_db
 from app.main import app
 
@@ -17,6 +18,7 @@ async def async_engine() -> AsyncGenerator[AsyncEngine, None]:
     try:
         yield engine
     finally:
+        await close_redis_client()
         await engine.dispose()
 
 

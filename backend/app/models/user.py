@@ -10,6 +10,8 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.api_key import APIKey
+    from app.models.endpoint import Endpoint
+    from app.models.event import Event
 
 
 class User(Base):
@@ -31,6 +33,14 @@ class User(Base):
     )
 
     api_keys: Mapped[list["APIKey"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    endpoints: Mapped[list["Endpoint"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    events: Mapped[list["Event"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
     )

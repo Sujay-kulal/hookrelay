@@ -9,10 +9,10 @@ from app.core.security import decode_access_token
 from app.models.user import User
 
 
-async def test_health_returns_postgres_ok(client: AsyncClient) -> None:
+async def test_health_returns_postgres_and_redis_ok(client: AsyncClient) -> None:
     response = await client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "postgres": "ok"}
+    assert response.json() == {"status": "ok", "postgres": "ok", "redis": "ok"}
 
 
 async def test_register_persists_lowercase_email_and_argon2id_hash(
