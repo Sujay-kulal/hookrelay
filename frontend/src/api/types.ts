@@ -145,7 +145,32 @@ export interface WebhookEvent {
 
 export interface WebhookEventDetail extends WebhookEvent {
   payload: Record<string, unknown>;
+  ai_summary?: string | null;
   delivery_attempts: DeliveryAttempt[];
+}
+
+export interface EventSummarizeResponse {
+  event_id: string;
+  ai_summary: string;
+  cached: boolean;
+  model: string;
+  embedding_stored: boolean;
+}
+
+export interface SimilarEventItem {
+  event_id: string;
+  event_type: string;
+  status: EventStatus;
+  endpoint_url: string;
+  endpoint_deleted: boolean;
+  last_error: string | null;
+  similarity: number;
+  created_at: string;
+}
+
+export interface SimilarEventsResponse {
+  event_id: string;
+  items: SimilarEventItem[];
 }
 
 export interface EventListParams {

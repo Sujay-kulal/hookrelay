@@ -278,6 +278,7 @@ async def get_event_detail(
         created_at=ev.created_at,
         updated_at=ev.updated_at,
         payload=ev.payload,
+        ai_summary=ev.ai_summary,
         delivery_attempts=[
             DeliveryAttemptResponse(
                 id=att.id,

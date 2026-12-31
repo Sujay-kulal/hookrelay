@@ -53,7 +53,13 @@ def test_render_blueprint_settings_and_no_secrets() -> None:
     assert api_env["RUN_EMBEDDED_WORKER"]["value"] == "true"
 
     # Secret keys must be sync: false (never hardcoded values)
-    for secret_key in ("DATABASE_URL", "REDIS_URL", "JWT_SECRET_KEY", "FERNET_KEY"):
+    for secret_key in (
+        "DATABASE_URL",
+        "REDIS_URL",
+        "JWT_SECRET_KEY",
+        "FERNET_KEY",
+        "GEMINI_API_KEY",
+    ):
         entry = api_env[secret_key]
         assert entry.get("sync") is False
         assert "value" not in entry
