@@ -9,6 +9,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.api.deps import get_redis
+from app.core.config import Settings, get_settings
 from app.core.rate_limit import get_redis_client
 from app.core.security import (
     encrypt_secret,
@@ -60,8 +61,21 @@ async def _setup_user_key_endpoint(
 class _NoopRedis:
     """Test double isolating non-rate-limit ingest tests from Redis command quotas."""
 
+    def __init__(self) -> None:
+        self.enqueued: list[tuple[str, dict[str, str], int | None, bool]] = []
+
     def pipeline(self, transaction: bool = True) -> "_NoopPipeline":
         return _NoopPipeline()
+
+    async def xadd(
+        self,
+        stream: str,
+        fields: dict[str, str],
+        maxlen: int | None = None,
+        approximate: bool = True,
+    ) -> str:
+        self.enqueued.append((stream, fields, maxlen, approximate))
+        return f"{len(self.enqueued)}-0"
 
 
 class _NoopPipeline:
@@ -182,7 +196,8 @@ async def test_ingest_persists_event_and_deduplicates_idempotency_key(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    app.dependency_overrides[get_redis] = lambda: _NoopRedis()
+    fake_redis = _NoopRedis()
+    app.dependency_overrides[get_redis] = lambda: fake_redis
     try:
         _, raw_key, endpoint_id = await _setup_user_key_endpoint(client, "ingest")
         _, raw_key_other, endpoint_other = await _setup_user_key_endpoint(client, "ingest_b")
@@ -257,6 +272,14 @@ async def test_ingest_persists_event_and_deduplicates_idempotency_key(
         assert row.retry_count == 0
         assert row.total_attempts == 0
         assert row.max_attempts == 8
+
+        # XADD called only for the 3 newly inserted events, never the 200 duplicate.
+        enqueued_ids = [fields["event_id"] for _s, fields, _m, _a in fake_redis.enqueued]
+        assert enqueued_ids == [
+            first_data["id"],
+            other_user.json()["id"],
+            blank.json()["id"],
+        ]
     finally:
         app.dependency_overrides.pop(get_redis, None)
 
@@ -357,11 +380,11 @@ async def test_concurrent_duplicate_events_insert_only_once(async_engine: AsyncE
                 await cleanup_db.commit()
 
 
-async def test_rate_limiting_live_redis_and_no_xadd(
+async def test_rate_limiting_live_redis_and_xadd(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    """Verify real Upstash Redis rate limiting returns 429 + Retry-After and does not XADD."""
+    """Verify real Upstash Redis rate limiting returns 429 + Retry-After and XADDs new events."""
     token, raw_key, endpoint_id = await _setup_user_key_endpoint(
         client,
         "rl_live",
@@ -373,8 +396,17 @@ async def test_rate_limiting_live_redis_and_no_xadd(
     )
     api_key_id = keys_resp.json()[0]["id"]
 
+    test_stream = f"hookrelay:test_ingest:{uuid4().hex[:8]}"
+    base_settings = get_settings()
+    test_settings = Settings(
+        database_url=base_settings.database_url,
+        redis_url=base_settings.redis_url,
+        jwt_secret_key=base_settings.jwt_secret_key,
+        fernet_key=base_settings.fernet_key,
+        redis_stream_key=test_stream,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
     redis = get_redis_client()
-    stream_len_before = await redis.xlen("hookrelay:deliveries")
 
     try:
         seconds_left = 60 - (time.time() % 60)
@@ -400,14 +432,16 @@ async def test_rate_limiting_live_redis_and_no_xadd(
             retry_after = int(limited.headers["Retry-After"])
             assert 1 <= retry_after <= 60
 
-        stream_len_after = await redis.xlen("hookrelay:deliveries")
-        assert stream_len_after == stream_len_before
+        stream_len = await redis.xlen(test_stream)
+        assert stream_len == 3
         print(
             f"\nLive rate-limit statuses: {[r.status_code for r in responses]}, "
             f"Retry-After: {[r.headers.get('Retry-After') for r in responses[3:]]}, "
-            f"stream_len_before={stream_len_before}, stream_len_after={stream_len_after}"
+            f"xadd_stream_len={stream_len}"
         )
     finally:
+        app.dependency_overrides.pop(get_settings, None)
+        await redis.delete(test_stream)
         rl_keys = [k async for k in redis.scan_iter(match=f"hookrelay:rl:{api_key_id}:*")]
         if rl_keys:
             await redis.delete(*rl_keys)

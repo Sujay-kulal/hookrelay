@@ -25,6 +25,16 @@ class Settings(BaseSettings):
     allow_http_webhooks: bool = False
     environment: str = "development"
 
+    # Phase 3: Redis Streams queue & delivery worker
+    redis_stream_key: str = "hookrelay:deliveries"
+    redis_consumer_group: str = "workers"
+    run_embedded_worker: bool = False
+    delivery_timeout_seconds: float = Field(default=10.0, gt=0, le=30.0)
+    delivery_max_redirects: int = Field(default=3, ge=0, le=5)
+    worker_max_concurrency: int = Field(default=5, ge=1, le=20)
+    worker_block_ms: int = Field(default=30_000, ge=100, le=60_000)
+    worker_claim_timeout_seconds: int = Field(default=60, ge=5, le=300)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

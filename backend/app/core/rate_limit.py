@@ -18,26 +18,41 @@ class RateLimitResult:
     retry_after: int
 
 
-@lru_cache(maxsize=1)
-def get_redis_client() -> Redis:
-    """Return the cached async Redis client configured for Upstash Redis."""
+def _validated_redis_url(raw_url: str) -> str:
     from urllib.parse import urlsplit
 
-    from app.core.config import get_settings
-
-    settings = get_settings()
-    raw_url = settings.redis_url.strip()
-    scheme = urlsplit(raw_url).scheme
+    cleaned = raw_url.strip()
+    scheme = urlsplit(cleaned).scheme
     if scheme not in {"redis", "rediss", "unix"}:
         raise ValueError(
             "Invalid REDIS_URL scheme; expected redis://, rediss://, or unix://"
         )
+    return cleaned
+
+
+def create_redis_client(
+    redis_url: str,
+    *,
+    socket_timeout: float = 5.0,
+    socket_connect_timeout: float = 5.0,
+) -> Redis:
+    """Create a validated async Redis client without leaking URL credentials on error."""
+    cleaned = _validated_redis_url(redis_url)
     return from_url(
-        raw_url,
+        cleaned,
         decode_responses=True,
-        socket_timeout=5.0,
-        socket_connect_timeout=5.0,
+        socket_timeout=socket_timeout,
+        socket_connect_timeout=socket_connect_timeout,
     )
+
+
+@lru_cache(maxsize=1)
+def get_redis_client() -> Redis:
+    """Return the cached async Redis client configured for Upstash Redis."""
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    return create_redis_client(settings.redis_url)
 
 
 async def close_redis_client() -> None:
