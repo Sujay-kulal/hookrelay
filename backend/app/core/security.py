@@ -1,5 +1,7 @@
 import hashlib
+import hmac
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -112,3 +114,51 @@ def decrypt_secret(ciphertext: str, fernet_key: str) -> str:
         return fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except (InvalidToken, UnicodeEncodeError, UnicodeDecodeError) as exc:
         raise ValueError("Unable to decrypt signing secret") from exc
+
+
+def sign_webhook_payload(
+    raw_body: bytes,
+    secret: str,
+    *,
+    timestamp: int | None = None,
+) -> tuple[int, str]:
+    """Compute HMAC-SHA256 webhook signature header value (t=<ts>,v1=<hex>)."""
+    ts = int(time.time()) if timestamp is None else timestamp
+    signed_content = f"{ts}.".encode("ascii") + raw_body
+    digest = hmac.new(secret.encode("utf-8"), signed_content, hashlib.sha256).hexdigest()
+    return ts, f"t={ts},v1={digest}"
+
+
+def verify_webhook_signature(
+    raw_body: bytes,
+    secret: str,
+    signature_header: str,
+    *,
+    tolerance_seconds: int = 300,
+    now_epoch: int | None = None,
+) -> bool:
+    """Verify an X-HookRelay-Signature header using constant-time comparison."""
+    parts: dict[str, str] = {}
+    for item in signature_header.split(","):
+        if "=" not in item:
+            return False
+        key, value = item.split("=", 1)
+        parts[key.strip()] = value.strip()
+
+    ts_raw = parts.get("t")
+    sig = parts.get("v1")
+    if not ts_raw or not sig:
+        return False
+
+    try:
+        ts = int(ts_raw)
+    except ValueError:
+        return False
+
+    current = int(time.time()) if now_epoch is None else now_epoch
+    if abs(current - ts) > tolerance_seconds:
+        return False
+
+    _, expected = sign_webhook_payload(raw_body, secret, timestamp=ts)
+    expected_sig = expected.split("v1=", 1)[1]
+    return hmac.compare_digest(sig, expected_sig)

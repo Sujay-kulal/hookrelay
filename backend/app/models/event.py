@@ -18,6 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.delivery_attempt import DeliveryAttempt
     from app.models.endpoint import Endpoint
     from app.models.user import User
 
@@ -117,3 +118,7 @@ class Event(Base):
 
     user: Mapped["User"] = relationship(back_populates="events")
     endpoint: Mapped["Endpoint"] = relationship(back_populates="events")
+    attempts: Mapped[list["DeliveryAttempt"]] = relationship(
+        back_populates="event",
+        cascade="all, delete-orphan",
+    )

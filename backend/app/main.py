@@ -1,5 +1,6 @@
+import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, status
@@ -12,16 +13,48 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_redis
 from app.api.v1.router import router as v1_router
-from app.core.rate_limit import close_redis_client
-from app.db.session import get_db, get_engine
+from app.core.config import get_settings
+from app.core.rate_limit import close_redis_client, create_redis_client
+from app.db.session import get_db, get_engine, get_session_factory
+from app.worker.consumer import run_consumer_loop
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    """Manage startup and graceful shutdown of shared database and Redis resources."""
+    """Manage startup and graceful shutdown of shared DB, Redis, and optional worker."""
+    settings = get_settings()
+    stop_event: asyncio.Event | None = None
+    worker_task: asyncio.Task[None] | None = None
+    worker_redis: Redis | None = None
+
+    if settings.run_embedded_worker:
+        stop_event = asyncio.Event()
+        block_timeout = (settings.worker_block_ms / 1000.0) + 10.0
+        worker_redis = create_redis_client(
+            settings.redis_url,
+            socket_timeout=block_timeout,
+            socket_connect_timeout=5.0,
+        )
+        worker_task = asyncio.create_task(
+            run_consumer_loop(
+                redis=worker_redis,
+                session_factory=get_session_factory(),
+                settings=settings,
+                stop_event=stop_event,
+            )
+        )
+
     try:
         yield
     finally:
+        if stop_event is not None:
+            stop_event.set()
+        if worker_task is not None:
+            worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker_task
+        if worker_redis is not None:
+            await worker_redis.aclose()
         await close_redis_client()
         if get_engine.cache_info().currsize > 0:
             await get_engine().dispose()

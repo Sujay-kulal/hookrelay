@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_api_key, get_redis
+from app.core.config import Settings, get_settings
 from app.core.rate_limit import check_rate_limit
 from app.db.session import get_db
 from app.models.api_key import APIKey
@@ -19,8 +20,23 @@ from app.schemas.event import EventIngestRequest, EventIngestResponse
 
 logger = logging.getLogger(__name__)
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
+STREAM_MAXLEN = 10_000
 
 router = APIRouter(prefix="/events", tags=["events"])
+
+
+async def _enqueue_delivery(redis: Redis, settings: Settings, event_id: str) -> None:
+    """Enqueue a newly persisted event ID onto the Redis delivery stream."""
+    try:
+        await redis.xadd(
+            settings.redis_stream_key,
+            {"event_id": event_id},
+            maxlen=STREAM_MAXLEN,
+            approximate=True,
+        )
+    except (RedisError, OSError) as exc:
+        # PostgreSQL is the source of truth; Phase 4 recovery sweep catches rare enqueue gaps.
+        logger.warning("Failed to enqueue event to Redis stream (%s)", type(exc).__name__)
 
 
 def _normalize_idempotency_key(raw_key: str | None) -> str | None:
@@ -43,13 +59,10 @@ async def ingest_event(
     api_key: Annotated[APIKey, Depends(get_api_key)],
     db: Annotated[AsyncSession, Depends(get_db)],
     redis: Annotated[Redis, Depends(get_redis)],
+    settings: Annotated[Settings, Depends(get_settings)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> Response:
-    """Persist an incoming webhook event with rate limiting and idempotency.
-
-    Phase 2 stores the event with status='pending' in PostgreSQL only.
-    Stream enqueueing (XADD) and asynchronous delivery are implemented in Phase 3.
-    """
+    """Persist an incoming webhook event, rate-limit, deduplicate, and enqueue via XADD."""
     try:
         limit_result = await check_rate_limit(redis, api_key.id, api_key.rate_limit_per_min)
     except (RedisError, OSError) as exc:
@@ -94,6 +107,7 @@ async def ingest_event(
         db.add(event)
         await db.commit()
         await db.refresh(event)
+        await _enqueue_delivery(redis, settings, str(event.id))
         body = EventIngestResponse(
             id=event.id,
             status=event.status,
@@ -125,6 +139,7 @@ async def ingest_event(
     await db.commit()
 
     if inserted is not None:
+        await _enqueue_delivery(redis, settings, str(inserted.id))
         body = EventIngestResponse(
             id=inserted.id,
             status=inserted.status,
