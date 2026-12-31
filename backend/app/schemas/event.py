@@ -1,10 +1,12 @@
 import json
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
 MAX_EVENT_PAYLOAD_BYTES = 262_144  # 256 KB
+EventStatusLiteral = Literal["pending", "delivering", "delivered", "retrying", "dead_letter"]
 
 
 class EventIngestRequest(BaseModel):
@@ -47,3 +49,49 @@ class EventReplayResponse(BaseModel):
     status: str
     retry_count: int
     total_attempts: int
+
+
+class DeliveryAttemptResponse(BaseModel):
+    """Serialized delivery attempt returned in event detail responses."""
+
+    id: UUID
+    attempt_number: int
+    response_status: int | None
+    response_body_snippet: str | None
+    error_message: str | None
+    duration_ms: int | None
+    created_at: datetime
+
+
+class EventSummaryResponse(BaseModel):
+    """Event row returned in GET /api/v1/events."""
+
+    id: UUID
+    endpoint_id: UUID
+    endpoint_url: str
+    endpoint_deleted: bool
+    event_type: str
+    status: str
+    retry_count: int
+    max_attempts: int
+    total_attempts: int
+    next_retry_at: datetime | None
+    last_error: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class EventListResponse(BaseModel):
+    """Paginated response returned by GET /api/v1/events."""
+
+    items: list[EventSummaryResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class EventDetailResponse(EventSummaryResponse):
+    """Full event detail plus ordered delivery attempts."""
+
+    payload: dict[str, Any]
+    delivery_attempts: list[DeliveryAttemptResponse]
