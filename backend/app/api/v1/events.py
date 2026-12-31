@@ -1,41 +1,43 @@
 import logging
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_api_key, get_redis
+from app.api.deps import get_api_key, get_current_user, get_redis
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import check_rate_limit
 from app.db.session import get_db
 from app.models.api_key import APIKey
 from app.models.endpoint import Endpoint
 from app.models.event import Event
-from app.schemas.event import EventIngestRequest, EventIngestResponse
+from app.models.user import User
+from app.schemas.event import EventIngestRequest, EventIngestResponse, EventReplayResponse
+from app.worker.retry_scheduler import remove_scheduled_retry
 
 logger = logging.getLogger(__name__)
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
-STREAM_MAXLEN = 10_000
 
 router = APIRouter(prefix="/events", tags=["events"])
 
 
 async def _enqueue_delivery(redis: Redis, settings: Settings, event_id: str) -> None:
-    """Enqueue a newly persisted event ID onto the Redis delivery stream."""
+    """Enqueue a newly persisted or replayed event ID onto the Redis delivery stream."""
     try:
         await redis.xadd(
             settings.redis_stream_key,
             {"event_id": event_id},
-            maxlen=STREAM_MAXLEN,
+            maxlen=settings.redis_stream_maxlen,
             approximate=True,
         )
     except (RedisError, OSError) as exc:
-        # PostgreSQL is the source of truth; Phase 4 recovery sweep catches rare enqueue gaps.
+        # PostgreSQL is the source of truth; recovery sweep catches rare enqueue gaps.
         logger.warning("Failed to enqueue event to Redis stream (%s)", type(exc).__name__)
 
 
@@ -167,4 +169,88 @@ async def ingest_event(
     return JSONResponse(
         status_code=status.HTTP_200_OK,
         content=body.model_dump(mode="json"),
+    )
+
+
+@router.post(
+    "/{event_id}/replay",
+    response_model=EventReplayResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def replay_event(
+    event_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis: Annotated[Redis, Depends(get_redis)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EventReplayResponse:
+    """Reset retry budget (keeping total_attempts monotonic) and re-enqueue event."""
+    lookup = (
+        await db.execute(
+            select(Event.status, Endpoint.deleted_at)
+            .join(Endpoint, Endpoint.id == Event.endpoint_id)
+            .where(Event.id == event_id, Event.user_id == current_user.id)
+        )
+    ).one_or_none()
+    if lookup is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Event not found",
+        )
+    if lookup.deleted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot replay event for a deleted endpoint",
+        )
+    if lookup.status == "delivering":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Event is currently delivering",
+        )
+
+    updated = (
+        await db.execute(
+            text(
+                """
+                UPDATE events
+                SET status = 'pending',
+                    retry_count = 0,
+                    next_retry_at = NULL,
+                    last_error = NULL,
+                    updated_at = now()
+                WHERE id = :event_id
+                  AND user_id = :user_id
+                  AND status != 'delivering'
+                RETURNING id, status, retry_count, total_attempts
+                """
+            ),
+            {"event_id": event_id, "user_id": current_user.id},
+        )
+    ).mappings().one_or_none()
+
+    if updated is None:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Event is currently delivering",
+        )
+
+    await db.commit()
+
+    # Best-effort ZREM clears any stale scheduled retry before re-enqueuing.
+    try:
+        await remove_scheduled_retry(redis, settings.redis_retry_zset_key, event_id)
+    except (RedisError, OSError) as exc:
+        logger.warning(
+            "Failed to ZREM stale retry for replayed event %s (%s)",
+            event_id,
+            type(exc).__name__,
+        )
+
+    await _enqueue_delivery(redis, settings, str(event_id))
+    return EventReplayResponse(
+        id=updated["id"],
+        status=updated["status"],
+        retry_count=int(updated["retry_count"]),
+        total_attempts=int(updated["total_attempts"]),
     )

@@ -23,10 +23,16 @@ from app.worker.consumer import _atomic_claim_event, process_stream_message
 class _FakeRedisAck:
     def __init__(self) -> None:
         self.acked: list[tuple[str, str, str]] = []
+        self.zset: dict[str, dict[str, float]] = {}
 
     async def xack(self, stream_key: str, group_name: str, message_id: str) -> int:
         self.acked.append((stream_key, group_name, message_id))
         return 1
+
+    async def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        bucket = self.zset.setdefault(key, {})
+        bucket.update(mapping)
+        return len(mapping)
 
 
 async def _create_fixture_event(
@@ -275,7 +281,7 @@ async def test_worker_failure_records_attempt_and_stale_claim_does_not_overwrite
         return httpx.MockTransport(lambda req: httpx.Response(503, text="service unavailable"))
 
     try:
-        # 1. Non-2xx failure records attempt with status='retrying', next_retry_at=NULL (Phase 4)
+        # 1. Non-2xx failure records attempt with status='retrying', next_retry_at set & ZADD called
         redis_fail = _FakeRedisAck()
         assert (
             await process_stream_message(
@@ -289,14 +295,15 @@ async def test_worker_failure_records_attempt_and_stale_claim_does_not_overwrite
                 url_validator=_validator,
                 transport_factory=_fail_transport,
             )
-            == "failed_recorded"
+            == "retrying_scheduled"
         )
         assert redis_fail.acked == [("hookrelay:test", "workers", "20-0")]
+        assert str(event_id) in redis_fail.zset.get(settings.redis_retry_zset_key, {})
 
         async with session_factory() as db:
             ev = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one()
             assert ev.status == "retrying"
-            assert ev.next_retry_at is None
+            assert ev.next_retry_at is not None
             assert ev.retry_count == 1
             assert ev.total_attempts == 1
             assert ev.last_error == "Receiver returned HTTP 503"
@@ -345,7 +352,7 @@ async def test_worker_failure_records_attempt_and_stale_claim_does_not_overwrite
                 fields={"event_id": str(del_event_id)},
                 url_validator=_validator,
             )
-            == "failed_recorded"
+            == "retrying_scheduled"
         )
         assert redis_del.acked == [("hookrelay:test", "workers", "22-0")]
     finally:

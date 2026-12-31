@@ -6,7 +6,7 @@ from contextlib import suppress
 from app.core.config import get_settings
 from app.core.rate_limit import create_redis_client
 from app.db.session import get_engine, get_session_factory
-from app.worker.consumer import run_consumer_loop
+from app.worker.consumer import run_worker
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,7 +33,7 @@ async def main() -> None:
             loop.add_signal_handler(sig, stop_event.set)
 
     try:
-        await run_consumer_loop(
+        await run_worker(
             redis=redis,
             session_factory=session_factory,
             settings=settings,

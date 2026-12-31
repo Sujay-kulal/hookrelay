@@ -38,3 +38,12 @@ class EventIngestResponse(BaseModel):
     status: str
     idempotency_key: str | None
     deduplicated: bool
+
+
+class EventReplayResponse(BaseModel):
+    """Response returned on manual event replay (202 Accepted)."""
+
+    id: UUID
+    status: str
+    retry_count: int
+    total_attempts: int
