@@ -195,13 +195,14 @@ export function AppShell() {
 
       {/* Mobile drawer */}
       {mobileOpen ? (
-        <div
-          className="fixed inset-0 z-40 flex bg-black/60 md:hidden"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setMobileOpen(false);
-          }}
-        >
-          <div className="flex w-60 flex-col border-r border-line-subtle bg-sidebar p-3">
+        <div className="fixed inset-0 z-40 flex md:hidden">
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            className="fixed inset-0 bg-black/60"
+            onClick={() => setMobileOpen(false)}
+          />
+          <div className="relative z-10 flex w-60 flex-col border-r border-line-subtle bg-sidebar p-3">
             <div className="mb-3 flex items-center justify-between border-b border-line-subtle pb-3">
               <span className="text-sm font-semibold text-ink-primary">HookRelay</span>
               <button
