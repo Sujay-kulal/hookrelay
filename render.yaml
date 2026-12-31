@@ -5,7 +5,7 @@ services:
     plan: free
     region: singapore
     rootDir: backend
-    buildCommand: pip install --only-binary :all: --require-hashes --no-deps -r requirements.txt
+    buildCommand: "pip install --only-binary :all: --require-hashes --no-deps -r requirements.txt"
     startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /livez
     autoDeploy: true
