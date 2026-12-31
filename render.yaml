@@ -56,10 +56,10 @@ services:
     routes:
       - type: rewrite
         source: /api/*
-        destination: https://hookrelay-api.onrender.com/api/*
+        destination: https://hookrelay-api-c5wb.onrender.com/api/*
       - type: rewrite
         source: /health
-        destination: https://hookrelay-api.onrender.com/health
+        destination: https://hookrelay-api-c5wb.onrender.com/health
       - type: rewrite
         source: /*
         destination: /index.html

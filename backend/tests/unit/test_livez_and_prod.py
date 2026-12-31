@@ -67,12 +67,14 @@ def test_render_blueprint_settings_and_no_secrets() -> None:
     web_env = {entry["key"]: entry["value"] for entry in web["envVars"]}
     assert web_env["VITE_USE_MOCK"] == "false"
 
-    # Rewrite ordering: /api/* and /health MUST precede SPA fallback /*
+    # Rewrite ordering: /api/* and /health MUST target real backend and precede SPA fallback /*
     routes = web["routes"]
     api_idx = next(i for i, r in enumerate(routes) if r["source"] == "/api/*")
     health_idx = next(i for i, r in enumerate(routes) if r["source"] == "/health")
     spa_idx = next(
         i for i, r in enumerate(routes) if r["source"] == "/*" and r["destination"] == "/index.html"
     )
+    assert routes[api_idx]["destination"] == "https://hookrelay-api-c5wb.onrender.com/api/*"
+    assert routes[health_idx]["destination"] == "https://hookrelay-api-c5wb.onrender.com/health"
     assert api_idx < spa_idx
     assert health_idx < spa_idx
