@@ -93,9 +93,12 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
 
     def __init__(self, pinned_ip: str) -> None:
         self._pinned_ip = pinned_ip
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = True
+        ssl_context.verify_mode = ssl.CERT_REQUIRED
         self._pool = httpcore.AsyncConnectionPool(
             network_backend=PinnedNetworkBackend(pinned_ip),
-            ssl_context=ssl.create_default_context(),
+            ssl_context=ssl_context,
             max_connections=1,
             max_keepalive_connections=0,
         )

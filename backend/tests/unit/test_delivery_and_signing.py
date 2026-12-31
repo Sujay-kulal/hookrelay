@@ -1,3 +1,4 @@
+import ssl
 from typing import Any
 
 import httpx
@@ -109,6 +110,8 @@ async def test_pinned_async_transport_builds_valid_httpcore_request() -> None:
             return None
 
     transport = PinnedAsyncTransport("93.184.216.34")
+    assert transport._pool._ssl_context.verify_mode == ssl.CERT_REQUIRED
+    assert transport._pool._ssl_context.check_hostname is True
     transport._pool = _FakePool()  # type: ignore[assignment]
     try:
         req = httpx.Request("POST", "https://hooks.example.com/hook", content=b'{"a":1}')
