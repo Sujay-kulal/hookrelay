@@ -16,7 +16,7 @@ from app.api.v1.router import router as v1_router
 from app.core.config import get_settings
 from app.core.rate_limit import close_redis_client, create_redis_client
 from app.db.session import get_db, get_engine, get_session_factory
-from app.worker.consumer import run_consumer_loop
+from app.worker.consumer import run_worker
 
 
 @asynccontextmanager
@@ -36,7 +36,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
             socket_connect_timeout=5.0,
         )
         worker_task = asyncio.create_task(
-            run_consumer_loop(
+            run_worker(
                 redis=worker_redis,
                 session_factory=get_session_factory(),
                 settings=settings,

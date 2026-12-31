@@ -3,7 +3,8 @@ import json
 import logging
 import os
 import socket
-from datetime import datetime
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -16,6 +17,13 @@ from app.core.config import Settings
 from app.core.security import decrypt_secret, sign_webhook_payload
 from app.models.delivery_attempt import DeliveryAttempt
 from app.worker.delivery import DeliveryResult, TransportFactory, URLValidator, deliver_webhook
+from app.worker.retry_scheduler import (
+    calculate_backoff_seconds,
+    reclaim_pending_messages,
+    run_recovery_sweep_loop,
+    run_retry_mover_loop,
+    schedule_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,17 +117,37 @@ async def _commit_delivery_outcome(
     event_id: UUID,
     claim_ts: datetime,
     attempt_number: int,
+    retry_count: int,
+    max_attempts: int,
+    retry_base_seconds: float,
+    retry_cap_seconds: float,
     request_headers: dict[str, str],
     result: DeliveryResult,
-) -> bool:
+) -> tuple[bool, str, datetime | None]:
     """Commit attempt record and next status only if this worker still owns the claim.
 
-    Phase 3 records 2xx as 'delivered' and failures as 'retrying' with
-    next_retry_at = NULL (ZSET retry scheduling, dead_letter, and recovery
-    sweeps are implemented in Phase 4).
+    - 2xx -> 'delivered', next_retry_at = NULL
+    - Failure & (retry_count + 1) >= max_attempts -> 'dead_letter', next_retry_at = NULL
+    - Failure & (retry_count + 1) < max_attempts -> 'retrying', next_retry_at = now + backoff
     """
-    next_status = "delivered" if result.ok else "retrying"
-    last_error = None if result.ok else result.error_message
+    new_retry_count = retry_count + 1
+    if result.ok:
+        next_status = "delivered"
+        next_retry_at: datetime | None = None
+        last_error: str | None = None
+    elif new_retry_count >= max_attempts:
+        next_status = "dead_letter"
+        next_retry_at = None
+        last_error = result.error_message
+    else:
+        delay = calculate_backoff_seconds(
+            new_retry_count,
+            base_seconds=retry_base_seconds,
+            cap_seconds=retry_cap_seconds,
+        )
+        next_status = "retrying"
+        next_retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+        last_error = result.error_message
 
     update_sql = text(
         """
@@ -127,7 +155,7 @@ async def _commit_delivery_outcome(
         SET status = :next_status,
             retry_count = retry_count + 1,
             total_attempts = total_attempts + 1,
-            next_retry_at = NULL,
+            next_retry_at = :next_retry_at,
             last_error = :last_error,
             updated_at = now()
         WHERE id = :id
@@ -143,6 +171,7 @@ async def _commit_delivery_outcome(
                 "id": event_id,
                 "claim_ts": claim_ts,
                 "next_status": next_status,
+                "next_retry_at": next_retry_at,
                 "last_error": last_error,
             },
         )
@@ -150,7 +179,7 @@ async def _commit_delivery_outcome(
 
     if updated_id is None:
         await session.rollback()
-        return False
+        return False, "", None
 
     attempt = DeliveryAttempt(
         event_id=event_id,
@@ -163,7 +192,7 @@ async def _commit_delivery_outcome(
     )
     session.add(attempt)
     await session.commit()
-    return True
+    return True, next_status, next_retry_at
 
 
 async def process_stream_message(
@@ -268,11 +297,15 @@ async def process_stream_message(
             )
 
     async with session_factory() as session:
-        committed = await _commit_delivery_outcome(
+        committed, next_status, next_retry_at = await _commit_delivery_outcome(
             session,
             event_id=event_id,
             claim_ts=claim_ts,
             attempt_number=attempt_number,
+            retry_count=int(claimed["retry_count"]),
+            max_attempts=int(claimed["max_attempts"]),
+            retry_base_seconds=settings.retry_base_seconds,
+            retry_cap_seconds=settings.retry_cap_seconds,
             request_headers=request_headers,
             result=result,
         )
@@ -281,8 +314,62 @@ async def process_stream_message(
         await redis.xack(stream_key, group_name, message_id)
         return "acked_stale_claim"
 
+    outcome = next_status
+    if next_status == "retrying" and next_retry_at is not None:
+        try:
+            await schedule_retry(
+                redis,
+                settings.redis_retry_zset_key,
+                event_id,
+                next_retry_at,
+            )
+            outcome = "retrying_scheduled"
+        except (RedisError, OSError) as exc:
+            # Postgres holds the authoritative next_retry_at; DB sweep heals ZSET.
+            logger.warning(
+                "Failed to ZADD retry for event %s (%s); DB sweep will recover",
+                event_id,
+                type(exc).__name__,
+            )
+            outcome = "retrying_zadd_failed"
+
     await redis.xack(stream_key, group_name, message_id)
-    return "delivered" if result.ok else "failed_recorded"
+    return outcome
+
+
+async def _bounded_process_message(
+    *,
+    semaphore: asyncio.Semaphore,
+    redis: Redis,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    stream_key: str,
+    group_name: str,
+    msg_id: str,
+    msg_fields: dict[str, Any],
+    url_validator: URLValidator | None = None,
+    transport_factory: TransportFactory | None = None,
+) -> None:
+    async with semaphore:
+        try:
+            outcome = await process_stream_message(
+                redis=redis,
+                session_factory=session_factory,
+                settings=settings,
+                stream_key=stream_key,
+                group_name=group_name,
+                message_id=msg_id,
+                fields=msg_fields,
+                url_validator=url_validator,
+                transport_factory=transport_factory,
+            )
+            logger.info("Processed message %s: %s", msg_id, outcome)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "Unhandled error processing message %s: %s",
+                msg_id,
+                type(exc).__name__,
+            )
 
 
 async def run_consumer_loop(
@@ -292,12 +379,15 @@ async def run_consumer_loop(
     settings: Settings,
     stop_event: asyncio.Event | None = None,
     consumer_id: str | None = None,
+    semaphore: asyncio.Semaphore | None = None,
+    url_validator: URLValidator | None = None,
+    transport_factory: TransportFactory | None = None,
 ) -> None:
     """Continuously read and deliver events via blocking XREADGROUP."""
     stream_key = settings.redis_stream_key
     group_name = settings.redis_consumer_group
     active_consumer = consumer_id or build_consumer_id()
-    semaphore = asyncio.Semaphore(settings.worker_max_concurrency)
+    active_semaphore = semaphore or asyncio.Semaphore(settings.worker_max_concurrency)
     shutdown = stop_event or asyncio.Event()
 
     await ensure_consumer_group(redis, stream_key, group_name)
@@ -307,26 +397,6 @@ async def run_consumer_loop(
         group_name,
         active_consumer,
     )
-
-    async def _bounded_process(msg_id: str, msg_fields: dict[str, Any]) -> None:
-        async with semaphore:
-            try:
-                outcome = await process_stream_message(
-                    redis=redis,
-                    session_factory=session_factory,
-                    settings=settings,
-                    stream_key=stream_key,
-                    group_name=group_name,
-                    message_id=msg_id,
-                    fields=msg_fields,
-                )
-                logger.info("Processed message %s: %s", msg_id, outcome)
-            except Exception as exc:  # noqa: BLE001
-                logger.exception(
-                    "Unhandled error processing message %s: %s",
-                    msg_id,
-                    type(exc).__name__,
-                )
 
     in_flight: set[asyncio.Task[None]] = set()
     try:
@@ -341,7 +411,8 @@ async def run_consumer_loop(
                 )
             except (RedisError, OSError) as exc:
                 logger.warning("Redis XREADGROUP error (%s); retrying shortly", type(exc).__name__)
-                await asyncio.sleep(2.0)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(shutdown.wait(), timeout=2.0)
                 continue
 
             if not entries:
@@ -349,10 +420,173 @@ async def run_consumer_loop(
 
             for _stream_name, messages in entries:
                 for msg_id, msg_fields in messages:
-                    task = asyncio.create_task(_bounded_process(msg_id, msg_fields))
+                    task = asyncio.create_task(
+                        _bounded_process_message(
+                            semaphore=active_semaphore,
+                            redis=redis,
+                            session_factory=session_factory,
+                            settings=settings,
+                            stream_key=stream_key,
+                            group_name=group_name,
+                            msg_id=msg_id,
+                            msg_fields=msg_fields,
+                            url_validator=url_validator,
+                            transport_factory=transport_factory,
+                        )
+                    )
                     in_flight.add(task)
                     task.add_done_callback(in_flight.discard)
     finally:
         if in_flight:
             await asyncio.gather(*in_flight, return_exceptions=True)
         logger.info("Worker consumer stopped (consumer=%s)", active_consumer)
+
+
+async def run_xautoclaim_loop(
+    *,
+    redis: Redis,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    stop_event: asyncio.Event | None = None,
+    consumer_id: str | None = None,
+    semaphore: asyncio.Semaphore | None = None,
+    url_validator: URLValidator | None = None,
+    transport_factory: TransportFactory | None = None,
+) -> None:
+    """Periodically reclaim idle PEL entries via XAUTOCLAIM and reprocess them."""
+    stream_key = settings.redis_stream_key
+    group_name = settings.redis_consumer_group
+    active_consumer = consumer_id or build_consumer_id()
+    active_semaphore = semaphore or asyncio.Semaphore(settings.worker_max_concurrency)
+    shutdown = stop_event or asyncio.Event()
+    interval = settings.xautoclaim_interval_seconds
+
+    logger.info(
+        "XAUTOCLAIM loop started (stream=%s, group=%s, consumer=%s, idle_ms=%d, interval=%.2fs)",
+        stream_key,
+        group_name,
+        active_consumer,
+        settings.xautoclaim_idle_ms,
+        interval,
+    )
+
+    in_flight: set[asyncio.Task[None]] = set()
+    try:
+        while not shutdown.is_set():
+            try:
+                await asyncio.wait_for(shutdown.wait(), timeout=interval)
+                break
+            except TimeoutError:
+                pass
+
+            try:
+                messages = await reclaim_pending_messages(
+                    redis,
+                    stream_key=stream_key,
+                    group_name=group_name,
+                    consumer_id=active_consumer,
+                    min_idle_ms=settings.xautoclaim_idle_ms,
+                    count=10,
+                )
+            except (RedisError, OSError) as exc:
+                logger.warning("Redis XAUTOCLAIM error (%s)", type(exc).__name__)
+                continue
+
+            if not messages:
+                continue
+
+            logger.info("XAUTOCLAIM reclaimed %d idle message(s)", len(messages))
+            for msg_id, msg_fields in messages:
+                task = asyncio.create_task(
+                    _bounded_process_message(
+                        semaphore=active_semaphore,
+                        redis=redis,
+                        session_factory=session_factory,
+                        settings=settings,
+                        stream_key=stream_key,
+                        group_name=group_name,
+                        msg_id=msg_id,
+                        msg_fields=msg_fields,
+                        url_validator=url_validator,
+                        transport_factory=transport_factory,
+                    )
+                )
+                in_flight.add(task)
+                task.add_done_callback(in_flight.discard)
+    finally:
+        if in_flight:
+            await asyncio.gather(*in_flight, return_exceptions=True)
+        logger.info("XAUTOCLAIM loop stopped (consumer=%s)", active_consumer)
+
+
+async def run_worker(
+    *,
+    redis: Redis,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    stop_event: asyncio.Event | None = None,
+    consumer_id: str | None = None,
+    url_validator: URLValidator | None = None,
+    transport_factory: TransportFactory | None = None,
+) -> None:
+    """Run all worker loops: consumer, retry mover, XAUTOCLAIM, and DB sweep."""
+    shutdown = stop_event or asyncio.Event()
+    active_consumer = consumer_id or build_consumer_id()
+    semaphore = asyncio.Semaphore(settings.worker_max_concurrency)
+
+    await ensure_consumer_group(redis, settings.redis_stream_key, settings.redis_consumer_group)
+
+    tasks = [
+        asyncio.create_task(
+            run_consumer_loop(
+                redis=redis,
+                session_factory=session_factory,
+                settings=settings,
+                stop_event=shutdown,
+                consumer_id=active_consumer,
+                semaphore=semaphore,
+                url_validator=url_validator,
+                transport_factory=transport_factory,
+            ),
+            name="hookrelay-consumer",
+        ),
+        asyncio.create_task(
+            run_retry_mover_loop(
+                redis=redis,
+                settings=settings,
+                stop_event=shutdown,
+            ),
+            name="hookrelay-retry-mover",
+        ),
+        asyncio.create_task(
+            run_xautoclaim_loop(
+                redis=redis,
+                session_factory=session_factory,
+                settings=settings,
+                stop_event=shutdown,
+                consumer_id=active_consumer,
+                semaphore=semaphore,
+                url_validator=url_validator,
+                transport_factory=transport_factory,
+            ),
+            name="hookrelay-xautoclaim",
+        ),
+        asyncio.create_task(
+            run_recovery_sweep_loop(
+                redis=redis,
+                session_factory=session_factory,
+                settings=settings,
+                stop_event=shutdown,
+            ),
+            name="hookrelay-recovery-sweep",
+        ),
+    ]
+
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        shutdown.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

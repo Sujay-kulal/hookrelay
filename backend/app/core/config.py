@@ -33,7 +33,18 @@ class Settings(BaseSettings):
     delivery_max_redirects: int = Field(default=3, ge=0, le=5)
     worker_max_concurrency: int = Field(default=5, ge=1, le=20)
     worker_block_ms: int = Field(default=30_000, ge=100, le=60_000)
-    worker_claim_timeout_seconds: int = Field(default=60, ge=5, le=300)
+    worker_claim_timeout_seconds: int = Field(default=60, ge=1, le=300)
+
+    # Phase 4: Retries (Redis Sorted Set + full-jitter backoff) & crash recovery
+    redis_retry_zset_key: str = "hookrelay:retries"
+    redis_stream_maxlen: int = Field(default=10_000, ge=100, le=1_000_000)
+    retry_base_seconds: float = Field(default=60.0, gt=0, le=3600.0)
+    retry_cap_seconds: float = Field(default=3600.0, gt=0, le=86400.0)
+    retry_check_interval_seconds: float = Field(default=15.0, gt=0, le=300.0)
+    retry_batch_size: int = Field(default=50, ge=1, le=500)
+    xautoclaim_interval_seconds: float = Field(default=60.0, gt=0, le=600.0)
+    xautoclaim_idle_ms: int = Field(default=60_000, ge=100, le=600_000)
+    recovery_sweep_interval_seconds: float = Field(default=900.0, gt=0, le=86400.0)
 
 
 @lru_cache(maxsize=1)
