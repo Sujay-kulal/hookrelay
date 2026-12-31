@@ -1,0 +1,155 @@
+import logging
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_api_key, get_redis
+from app.core.rate_limit import check_rate_limit
+from app.db.session import get_db
+from app.models.api_key import APIKey
+from app.models.endpoint import Endpoint
+from app.models.event import Event
+from app.schemas.event import EventIngestRequest, EventIngestResponse
+
+logger = logging.getLogger(__name__)
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
+
+router = APIRouter(prefix="/events", tags=["events"])
+
+
+def _normalize_idempotency_key(raw_key: str | None) -> str | None:
+    if raw_key is None:
+        return None
+    stripped = raw_key.strip()
+    if not stripped:
+        return None
+    if len(stripped) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Idempotency-Key must not exceed {MAX_IDEMPOTENCY_KEY_LENGTH} characters",
+        )
+    return stripped
+
+
+@router.post("", response_model=EventIngestResponse, status_code=status.HTTP_202_ACCEPTED)
+async def ingest_event(
+    payload: EventIngestRequest,
+    api_key: Annotated[APIKey, Depends(get_api_key)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis: Annotated[Redis, Depends(get_redis)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> Response:
+    """Persist an incoming webhook event with rate limiting and idempotency.
+
+    Phase 2 stores the event with status='pending' in PostgreSQL only.
+    Stream enqueueing (XADD) and asynchronous delivery are implemented in Phase 3.
+    """
+    try:
+        limit_result = await check_rate_limit(redis, api_key.id, api_key.rate_limit_per_min)
+    except (RedisError, OSError) as exc:
+        logger.warning("Redis rate limiter unavailable: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Rate limiter unavailable",
+        ) from exc
+
+    if not limit_result.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded",
+            headers={"Retry-After": str(limit_result.retry_after)},
+        )
+
+    normalized_key = _normalize_idempotency_key(idempotency_key)
+
+    endpoint_result = await db.execute(
+        select(Endpoint.id).where(
+            Endpoint.id == payload.endpoint_id,
+            Endpoint.user_id == api_key.user_id,
+            Endpoint.is_active.is_(True),
+            Endpoint.deleted_at.is_(None),
+        )
+    )
+    if endpoint_result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Endpoint not found, inactive, or deleted",
+        )
+
+    if normalized_key is None:
+        event = Event(
+            user_id=api_key.user_id,
+            endpoint_id=payload.endpoint_id,
+            event_type=payload.event_type,
+            idempotency_key=None,
+            payload=payload.payload,
+            status="pending",
+        )
+        db.add(event)
+        await db.commit()
+        await db.refresh(event)
+        body = EventIngestResponse(
+            id=event.id,
+            status=event.status,
+            idempotency_key=None,
+            deduplicated=False,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=body.model_dump(mode="json"),
+        )
+
+    insert_stmt = (
+        pg_insert(Event)
+        .values(
+            user_id=api_key.user_id,
+            endpoint_id=payload.endpoint_id,
+            event_type=payload.event_type,
+            idempotency_key=normalized_key,
+            payload=payload.payload,
+            status="pending",
+        )
+        .on_conflict_do_nothing(
+            index_elements=["user_id", "idempotency_key"],
+            index_where=Event.idempotency_key.is_not(None),
+        )
+        .returning(Event.id, Event.status, Event.idempotency_key)
+    )
+    inserted = (await db.execute(insert_stmt)).one_or_none()
+    await db.commit()
+
+    if inserted is not None:
+        body = EventIngestResponse(
+            id=inserted.id,
+            status=inserted.status,
+            idempotency_key=inserted.idempotency_key,
+            deduplicated=False,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=body.model_dump(mode="json"),
+        )
+
+    existing_result = await db.execute(
+        select(Event.id, Event.status, Event.idempotency_key).where(
+            Event.user_id == api_key.user_id,
+            Event.idempotency_key == normalized_key,
+        )
+    )
+    existing = existing_result.one()
+    body = EventIngestResponse(
+        id=existing.id,
+        status=existing.status,
+        idempotency_key=existing.idempotency_key,
+        deduplicated=True,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content=body.model_dump(mode="json"),
+    )

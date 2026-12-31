@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt
+from cryptography.fernet import Fernet, InvalidToken
 from jwt.exceptions import InvalidTokenError
 from pwdlib import PasswordHash
 from pwdlib.exceptions import PwdlibError
@@ -11,6 +12,7 @@ from pwdlib.hashers.argon2 import Argon2Hasher
 
 API_KEY_PREFIX = "hr_live_"
 KEY_PREFIX_LENGTH = 12
+WEBHOOK_SECRET_PREFIX = "whsec_"
 
 _password_hash = PasswordHash((Argon2Hasher(),))
 _DUMMY_HASH = _password_hash.hash("hookrelay-dummy-password-for-timing-mitigation")
@@ -83,3 +85,30 @@ def generate_api_key() -> tuple[str, str, str]:
     key_prefix = raw_key[:KEY_PREFIX_LENGTH]
     key_hash = hash_api_key(raw_key)
     return raw_key, key_prefix, key_hash
+
+
+def generate_signing_secret() -> str:
+    """Generate a new webhook endpoint HMAC signing secret."""
+    return f"{WEBHOOK_SECRET_PREFIX}{secrets.token_hex(16)}"
+
+
+def _build_fernet(fernet_key: str) -> Fernet:
+    try:
+        return Fernet(fernet_key.encode("utf-8"))
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid FERNET_KEY format") from exc
+
+
+def encrypt_secret(plaintext: str, fernet_key: str) -> str:
+    """Encrypt a webhook signing secret with Fernet for storage at rest."""
+    fernet = _build_fernet(fernet_key)
+    return fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret(ciphertext: str, fernet_key: str) -> str:
+    """Decrypt a Fernet-encrypted webhook signing secret."""
+    fernet = _build_fernet(fernet_key)
+    try:
+        return fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeEncodeError, UnicodeDecodeError) as exc:
+        raise ValueError("Unable to decrypt signing secret") from exc

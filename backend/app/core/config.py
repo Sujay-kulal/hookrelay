@@ -17,9 +17,12 @@ class Settings(BaseSettings):
     )
 
     database_url: str = Field(min_length=1)
+    redis_url: str = Field(min_length=1)
     jwt_secret_key: str = Field(min_length=16)
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = Field(default=30, ge=1)
+    fernet_key: str = Field(min_length=1)
+    allow_http_webhooks: bool = False
     environment: str = "development"
 
 
