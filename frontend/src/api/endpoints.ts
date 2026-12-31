@@ -12,6 +12,7 @@ import type {
   EndpointSummary,
   EventListParams,
   EventListRaw,
+  EventSummarizeResponse,
   HealthResponse,
   LoginResponse,
   PaginatedEvents,
@@ -20,6 +21,7 @@ import type {
   SendEventRequest,
   SendEventResponse,
   SendEventResult,
+  SimilarEventsResponse,
   UpdateEndpointRequest,
   WebhookEventDetail,
 } from './types';
@@ -178,4 +180,25 @@ export async function replayEvent(id: string): Promise<ReplayEventResponse> {
     { method: 'POST' }
   );
   return data ?? {};
+}
+
+export async function summarizeEvent(
+  id: string,
+  refresh = false
+): Promise<EventSummarizeResponse> {
+  if (USE_MOCK) return mockApi.summarizeEvent(id);
+  const query = refresh ? '?refresh=true' : '';
+  const { data } = await apiRequest<EventSummarizeResponse>(
+    `${API_BASE}/events/${encodeURIComponent(id)}/summarize${query}`,
+    { method: 'POST' }
+  );
+  return data;
+}
+
+export async function getSimilarEvents(id: string): Promise<SimilarEventsResponse> {
+  if (USE_MOCK) return mockApi.getSimilarEvents(id);
+  const { data } = await apiRequest<SimilarEventsResponse>(
+    `${API_BASE}/events/${encodeURIComponent(id)}/similar`
+  );
+  return data;
 }

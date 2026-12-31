@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     xautoclaim_idle_ms: int = Field(default=60_000, ge=100, le=600_000)
     recovery_sweep_interval_seconds: float = Field(default=900.0, gt=0, le=86400.0)
 
+    # Phase 7: Optional Gemini failure summaries & pgvector similar-error search
+    gemini_api_key: str | None = None
+    gemini_summary_model: str = "gemini-3.5-flash-lite"
+    gemini_embedding_model: str = "gemini-embedding-001"
+    gemini_embedding_dimensions: int = Field(default=768, ge=128, le=3072)
+    gemini_timeout_seconds: float = Field(default=20.0, gt=0, le=60.0)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

@@ -16,6 +16,7 @@ import type {
   CreateEndpointResponse,
   EndpointSummary,
   EventListParams,
+  EventSummarizeResponse,
   HealthResponse,
   LoginResponse,
   PaginatedEvents,
@@ -23,6 +24,7 @@ import type {
   ReplayEventResponse,
   SendEventRequest,
   SendEventResult,
+  SimilarEventsResponse,
   UpdateEndpointRequest,
   WebhookEventDetail,
 } from './types';
@@ -332,5 +334,42 @@ export const mockApi = {
     };
     events = events.map((e) => (e.id === id ? updated : e));
     return { id: updated.id, status: updated.status };
+  },
+
+  async summarizeEvent(id: string): Promise<EventSummarizeResponse> {
+    await delay(220);
+    const ev = events.find((e) => e.id === id);
+    if (!ev) throw new ApiError(404, 'Event not found.');
+    const summary =
+      ev.ai_summary ||
+      `Receiver returned repeated failures for ${ev.event_type}. Check upstream database pool limits and receiver timeouts, then replay once healthy.`;
+    events = events.map((e) => (e.id === id ? { ...e, ai_summary: summary } : e));
+    return {
+      event_id: id,
+      ai_summary: summary,
+      cached: Boolean(ev.ai_summary),
+      model: 'gemini-3.5-flash-lite',
+      embedding_stored: true,
+    };
+  },
+
+  async getSimilarEvents(id: string): Promise<SimilarEventsResponse> {
+    await delay(180);
+    const ev = events.find((e) => e.id === id);
+    if (!ev) throw new ApiError(404, 'Event not found.');
+    const items = events
+      .filter((other) => other.id !== id && (other.status === 'retrying' || other.status === 'dead_letter'))
+      .slice(0, 5)
+      .map((other, idx) => ({
+        event_id: other.id,
+        event_type: other.event_type,
+        status: other.status,
+        endpoint_url: other.endpoint_url ?? other.endpoint_id,
+        endpoint_deleted: other.endpoint_deleted,
+        last_error: other.delivery_attempts[other.delivery_attempts.length - 1]?.error_message ?? null,
+        similarity: Math.max(0.5, 0.93 - idx * 0.08),
+        created_at: other.created_at,
+      }));
+    return { event_id: id, items };
   },
 };

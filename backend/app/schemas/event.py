@@ -94,4 +94,5 @@ class EventDetailResponse(EventSummaryResponse):
     """Full event detail plus ordered delivery attempts."""
 
     payload: dict[str, Any]
+    ai_summary: str | None = None
     delivery_attempts: list[DeliveryAttemptResponse]

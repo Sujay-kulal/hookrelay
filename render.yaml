@@ -30,6 +30,8 @@ services:
         sync: false
       - key: FERNET_KEY
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
 
   - type: web
     name: hookrelay-web
