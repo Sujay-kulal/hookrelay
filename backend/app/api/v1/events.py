@@ -2,11 +2,11 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,10 +15,20 @@ from app.core.config import Settings, get_settings
 from app.core.rate_limit import check_rate_limit
 from app.db.session import get_db
 from app.models.api_key import APIKey
+from app.models.delivery_attempt import DeliveryAttempt
 from app.models.endpoint import Endpoint
 from app.models.event import Event
 from app.models.user import User
-from app.schemas.event import EventIngestRequest, EventIngestResponse, EventReplayResponse
+from app.schemas.event import (
+    DeliveryAttemptResponse,
+    EventDetailResponse,
+    EventIngestRequest,
+    EventIngestResponse,
+    EventListResponse,
+    EventReplayResponse,
+    EventStatusLiteral,
+    EventSummaryResponse,
+)
 from app.worker.retry_scheduler import remove_scheduled_retry
 
 logger = logging.getLogger(__name__)
@@ -169,6 +179,117 @@ async def ingest_event(
     return JSONResponse(
         status_code=status.HTTP_200_OK,
         content=body.model_dump(mode="json"),
+    )
+
+
+@router.get("", response_model=EventListResponse)
+async def list_events(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    event_status: Annotated[EventStatusLiteral | None, Query(alias="status")] = None,
+    endpoint_id: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> EventListResponse:
+    """List paginated events owned by the authenticated user (including deleted endpoints)."""
+    filters = [Event.user_id == current_user.id]
+    if event_status is not None:
+        filters.append(Event.status == event_status)
+    if endpoint_id is not None:
+        filters.append(Event.endpoint_id == endpoint_id)
+
+    total = int(
+        (await db.execute(select(func.count(Event.id)).where(*filters))).scalar_one()
+    )
+
+    rows = (
+        await db.execute(
+            select(Event, Endpoint.url, Endpoint.deleted_at)
+            .join(Endpoint, Endpoint.id == Event.endpoint_id)
+            .where(*filters)
+            .order_by(Event.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+    ).all()
+
+    items = [
+        EventSummaryResponse(
+            id=ev.id,
+            endpoint_id=ev.endpoint_id,
+            endpoint_url=ep_url,
+            endpoint_deleted=ep_deleted_at is not None,
+            event_type=ev.event_type,
+            status=ev.status,
+            retry_count=ev.retry_count,
+            max_attempts=ev.max_attempts,
+            total_attempts=ev.total_attempts,
+            next_retry_at=ev.next_retry_at,
+            last_error=ev.last_error,
+            created_at=ev.created_at,
+            updated_at=ev.updated_at,
+        )
+        for ev, ep_url, ep_deleted_at in rows
+    ]
+    return EventListResponse(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get("/{event_id}", response_model=EventDetailResponse)
+async def get_event_detail(
+    event_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> EventDetailResponse:
+    """Return full event details and ordered delivery attempts for the owning user."""
+    row = (
+        await db.execute(
+            select(Event, Endpoint.url, Endpoint.deleted_at)
+            .join(Endpoint, Endpoint.id == Event.endpoint_id)
+            .where(Event.id == event_id, Event.user_id == current_user.id)
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Event not found",
+        )
+
+    ev, ep_url, ep_deleted_at = row
+    attempts = (
+        await db.execute(
+            select(DeliveryAttempt)
+            .where(DeliveryAttempt.event_id == event_id)
+            .order_by(DeliveryAttempt.attempt_number.asc())
+        )
+    ).scalars().all()
+
+    return EventDetailResponse(
+        id=ev.id,
+        endpoint_id=ev.endpoint_id,
+        endpoint_url=ep_url,
+        endpoint_deleted=ep_deleted_at is not None,
+        event_type=ev.event_type,
+        status=ev.status,
+        retry_count=ev.retry_count,
+        max_attempts=ev.max_attempts,
+        total_attempts=ev.total_attempts,
+        next_retry_at=ev.next_retry_at,
+        last_error=ev.last_error,
+        created_at=ev.created_at,
+        updated_at=ev.updated_at,
+        payload=ev.payload,
+        delivery_attempts=[
+            DeliveryAttemptResponse(
+                id=att.id,
+                attempt_number=att.attempt_number,
+                response_status=att.response_status,
+                response_body_snippet=att.response_body_snippet,
+                error_message=att.error_message,
+                duration_ms=att.duration_ms,
+                created_at=att.created_at,
+            )
+            for att in attempts
+        ],
     )
 
 
