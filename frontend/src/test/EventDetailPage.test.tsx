@@ -78,13 +78,63 @@ describe('EventDetailPage AI Insights', () => {
 
     const sumBtn = await screen.findByRole('button', { name: /summarize failure/i });
     await user.click(sumBtn);
-    expect(
-      await screen.findByText(/upstream returned 503\. verify capacity and replay\./i)
-    ).toBeInTheDocument();
+    const summaryEl = await screen.findByText(
+      /upstream returned 503\. verify capacity and replay\./i
+    );
+    expect(summaryEl).toBeInTheDocument();
+    expect(summaryEl).toHaveClass('whitespace-pre-line');
 
     await user.click(screen.getByRole('button', { name: /find similar/i }));
     expect(await screen.findByText('charge.failed')).toBeInTheDocument();
     expect(screen.getByText('92%')).toBeInTheDocument();
+  });
+
+  it('replaces cached summary when Refresh Summary is clicked', async () => {
+    vi.spyOn(endpoints, 'getEventDetail').mockResolvedValue({
+      id: 'evt_fail_1',
+      endpoint_id: 'ep_01',
+      endpoint_url: 'https://hooks.example.com/receiver',
+      endpoint_deleted: false,
+      event_type: 'invoice.paid',
+      status: 'dead_letter',
+      retry_count: 8,
+      max_attempts: 8,
+      total_attempts: 8,
+      last_error: 'Receiver returned HTTP 503',
+      ai_summary: 'Old cached summary text.',
+      created_at: new Date().toISOString(),
+      payload: { invoice_id: 'inv_1' },
+      delivery_attempts: [
+        {
+          id: 'att_1',
+          attempt_number: 1,
+          response_status: 503,
+          error_message: 'Service unavailable',
+          duration_ms: 300,
+          created_at: new Date().toISOString(),
+        },
+      ],
+    });
+    const sumSpy = vi.spyOn(endpoints, 'summarizeEvent').mockResolvedValue({
+      event_id: 'evt_fail_1',
+      ai_summary: 'Latest attempt returned HTTP 503.\n\n1. Check receiver.\n2. Replay.',
+      cached: false,
+      model: 'gemini-3.5-flash-lite',
+      embedding_stored: true,
+    });
+
+    const user = userEvent.setup();
+    renderDetail();
+
+    expect(await screen.findByText('Old cached summary text.')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /refresh summary/i }));
+    await waitFor(() => {
+      expect(sumSpy).toHaveBeenCalledWith('evt_fail_1', true);
+    });
+    const updated = await screen.findByText(/Latest attempt returned HTTP 503\./);
+    expect(updated).toHaveClass('whitespace-pre-line');
+    expect(screen.queryByText('Old cached summary text.')).not.toBeInTheDocument();
   });
 
   it('shows graceful quota error when AI returns 429', async () => {

@@ -22,6 +22,7 @@ from app.services.gemini_ai import (
     AIServiceProtocol,
     GeminiAIService,
     build_sanitized_error_context,
+    normalize_plain_text_summary,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,7 @@ async def summarize_event_failure(
     if event.ai_summary and not refresh:
         return EventSummarizeResponse(
             event_id=event.id,
-            ai_summary=event.ai_summary,
+            ai_summary=normalize_plain_text_summary(event.ai_summary),
             cached=True,
             model=ai_service.summary_model,
             embedding_stored=event.error_embedding is not None,
@@ -122,9 +123,16 @@ async def summarize_event_failure(
         )
 
     try:
-        summary = await ai_service.summarize_error(error_context)
+        raw_summary = await ai_service.summarize_error(error_context)
     except AIError as exc:
         raise _map_ai_http_error(exc) from exc
+
+    summary = normalize_plain_text_summary(raw_summary)
+    if not summary:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI returned an empty summary.",
+        )
 
     embedding_stored = event.error_embedding is not None
     if not embedding_stored or refresh:

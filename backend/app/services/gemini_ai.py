@@ -11,8 +11,13 @@ logger = logging.getLogger(__name__)
 
 SUMMARY_SYSTEM_PROMPT = (
     "You are an SRE assistant for a webhook delivery platform. "
-    "Summarize the likely root cause of the delivery failure and give 1-2 concise, "
-    "actionable remediation steps in plain text (3-5 short sentences max). "
+    "Respond in plain text ONLY: do not use Markdown, asterisks (**), bold, italics, "
+    "headings (#), or backticks. "
+    "Start with 1-2 short sentences naming the latest delivery attempt's HTTP status "
+    "(if present) and likely root cause. "
+    "Then put a blank line and 1-2 concise remediation steps, each numbered on its own line "
+    "(e.g. '1. ...' newline '2. ...'). "
+    "Always match the HTTP status from latest_http_status when describing the current failure. "
     "Never ask for or invent payload contents, secrets, or headers."
 )
 
@@ -79,6 +84,26 @@ def sanitize_error_text(raw: str | None, max_len: int = 512) -> str | None:
     return cleaned
 
 
+def normalize_plain_text_summary(raw: str) -> str:
+    """Strip stray Markdown markers and place numbered steps on separate lines."""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    # Strip paired bold/italic/code markers and headings while keeping readable text.
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"__(.+?)__", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"(?m)^#{1,6}\s+", "", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    # Break inline numbered steps ("... failure. 1. Check ... 2. Replay ...") onto new lines,
+    # without splitting HTTP status codes like "HTTP 503. Next".
+    text = re.sub(r"([.!?:;])\s+(?=[1-9]\.\s+)", r"\1\n", text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
+    normalized = "\n".join(lines)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
 def build_sanitized_error_context(
     *,
     event_type: str,
@@ -109,6 +134,14 @@ def build_sanitized_error_context(
         f"status: {sanitize_error_text(status, max_len=32) or 'unknown'}",
         f"retry_budget: {retry_count}/{max_attempts}",
     ]
+    if attempts:
+        latest = attempts[-1]
+        lines.append(f"latest_attempt_number: {latest.attempt_number}")
+        if latest.response_status is not None:
+            lines.append(f"latest_http_status: {latest.response_status}")
+        latest_err = sanitize_error_text(latest.error_message, max_len=240)
+        if latest_err:
+            lines.append(f"latest_error: {latest_err}")
     if sanitized_last_error:
         lines.append(f"last_error: {sanitized_last_error}")
 
@@ -186,7 +219,7 @@ class GeminiAIService:
             logger.warning("Gemini summary call failed (%s)", type(exc).__name__)
             raise _classify_provider_error(exc) from exc
 
-        text = (getattr(interaction, "output_text", None) or "").strip()
+        text = normalize_plain_text_summary(getattr(interaction, "output_text", None) or "")
         if not text:
             raise AIProviderError("AI returned an empty summary.")
         return text
