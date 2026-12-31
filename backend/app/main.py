@@ -68,6 +68,12 @@ app = FastAPI(
 app.include_router(v1_router, prefix="/api/v1")
 
 
+@app.get("/livez", tags=["health"])
+async def liveness_check() -> dict[str, str]:
+    """Lightweight liveness probe with no PostgreSQL or Redis calls."""
+    return {"status": "ok"}
+
+
 @app.get("/health", tags=["health"])
 async def health_check(
     db: Annotated[AsyncSession, Depends(get_db)],
